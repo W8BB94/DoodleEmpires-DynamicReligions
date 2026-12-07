@@ -5,3 +5,4 @@ obj/
 *.user
 *.pdb
 *.dll
+!Precompiled/DynamicReligions.dll

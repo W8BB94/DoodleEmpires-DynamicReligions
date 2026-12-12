@@ -15,10 +15,9 @@ namespace DynamicReligions
         };
 
         /// <summary>
-        /// Rebuilds per-nation and global faith tile counts directly from TilemapManager.tileDataDict.
-        /// Updates Nations.faith (dominant/majority religion) and Faiths.isDead (global tile count == 0).
+        /// Full rebuild from TilemapManager.tileDataDict (called only once on world load/init).
         /// </summary>
-        public static void RecalculateFaithStats(TilemapManager tm)
+        public static void RebuildFaithStatsFromMap(TilemapManager tm)
         {
             if (tm == null || tm.tileDataDict == null) return;
 
@@ -56,6 +55,27 @@ namespace DynamicReligions
                 }
             }
 
+            ModState.StatsInitialized = true;
+            SyncEntitiesFromCaches(tm, nationTotalTiles);
+        }
+
+        /// <summary>
+        /// Fast O(nations + faiths) sync using incrementally maintained NationFaithCounts & GlobalFaithCounts.
+        /// Never scans tileDataDict after initialization.
+        /// </summary>
+        public static void RecalculateFaithStats(TilemapManager tm)
+        {
+            if (tm == null || tm.tileDataDict == null) return;
+            if (!ModState.StatsInitialized)
+            {
+                RebuildFaithStatsFromMap(tm);
+                return;
+            }
+            SyncEntitiesFromCaches(tm, null);
+        }
+
+        private static void SyncEntitiesFromCaches(TilemapManager tm, Dictionary<int, int> precomputedNationTotals)
+        {
             if (tm.faiths != null)
             {
                 for (int i = 0; i < tm.faiths.Count; i++)
@@ -80,7 +100,12 @@ namespace DynamicReligions
                     global::Nations n = tm.nations[i];
                     if (n == null || n.ID <= 0) continue;
 
-                    nationTotalTiles.TryGetValue(n.ID, out int nTotal);
+                    int nTotal = 0;
+                    if (precomputedNationTotals != null)
+                        precomputedNationTotals.TryGetValue(n.ID, out nTotal);
+                    else
+                        nTotal = GetTotalNationTiles(tm, n.ID);
+
                     var nMeta = ModState.GetOrCreateNationMeta(n.ID);
                     if (nMeta != null && nTotal > nMeta.PeakTileCount)
                         nMeta.PeakTileCount = nTotal;
@@ -89,6 +114,7 @@ namespace DynamicReligions
                     {
                         int dom = GetDominantFaithInNation(tm, n.ID, out _, out _);
                         n.faith = dom > 0 ? dom : 0;
+                        n.cantFound = !CanFoundReligionInNation(tm, n.ID);
                     }
                     else if (n.isDead && nMeta != null && nMeta.PrlFaithId > 0)
                     {
@@ -280,8 +306,9 @@ namespace DynamicReligions
             }
 
             var borderRefresh = new HashSet<Vector3Int>();
-            bool inFaithMode = tm.modeText != null && tm.modeText.text != null &&
-                               tm.modeText.text.IndexOf("Faith", StringComparison.OrdinalIgnoreCase) >= 0;
+            bool inFaithMode = (tm.modeText != null && tm.modeText.text != null &&
+                                tm.modeText.text.IndexOf("Faith", StringComparison.OrdinalIgnoreCase) >= 0) ||
+                               (tm.faithMap != null && tm.faithMap.gameObject.activeInHierarchy);
 
             int changed = 0;
             foreach (var pos in tiles)
@@ -296,6 +323,7 @@ namespace DynamicReligions
                         oldSet.Remove(pos);
                     if (tm.faithTileCounts.ContainsKey(oldFaith))
                         tm.faithTileCounts[oldFaith] = Math.Max(0, tm.faithTileCounts[oldFaith] - 1);
+                    ModState.AdjustTileFaithCount(td.kingdomIndex, oldFaith, -1);
                 }
 
                 td.faithIndex = faith.ID;
@@ -303,9 +331,11 @@ namespace DynamicReligions
                 newSet.Add(pos);
                 tm.faithTileCounts.TryGetValue(faith.ID, out int curCount);
                 tm.faithTileCounts[faith.ID] = curCount + 1;
+                ModState.AdjustTileFaithCount(td.kingdomIndex, faith.ID, +1);
 
-                if (tm.faithMap != null && inFaithMode)
-                    tm.faithMap.SetColor(pos, faith.color);
+                // Faith Mode fills base tile colors on tm.tilemap; tm.faithMap is border overlay
+                if (inFaithMode && tm.tilemap != null)
+                    tm.tilemap.SetColor(pos, faith.color);
 
                 borderRefresh.Add(pos);
                 for (int d = 0; d < Dirs.Length; d++)
@@ -389,6 +419,24 @@ namespace DynamicReligions
             return painted;
         }
 
+        private static bool HasRiverGapBetween(TilemapManager tm, Vector3Int a, Vector3Int b)
+        {
+            int dx = b.x - a.x;
+            int dy = b.y - a.y;
+            int steps = Math.Max(Math.Abs(dx), Math.Abs(dy));
+            if (steps <= 1) return false;
+
+            for (int s = 1; s < steps; s++)
+            {
+                int x = a.x + Mathf.RoundToInt((float)dx * s / steps);
+                int y = a.y + Mathf.RoundToInt((float)dy * s / steps);
+                var mid = new Vector3Int(x, y, a.z);
+                if (!tm.tileDataDict.TryGetValue(mid, out var midTd) || midTd == null || midTd.kingdomIndex <= 0)
+                    return true;
+            }
+            return false;
+        }
+
         private static List<Vector3Int> GrowContiguousBlob(
             TilemapManager tm,
             HashSet<Vector3Int> allowedSet,
@@ -402,8 +450,35 @@ namespace DynamicReligions
             var frontier = new List<Vector3Int> { seed };
             visited.Add(seed);
 
-            while (frontier.Count > 0 && result.Count < targetSize)
+            while (result.Count < targetSize)
             {
+                // If local riverbank is full, jump narrow rivers (up to 3 water tiles) to reach other parts of allowedSet
+                if (frontier.Count == 0)
+                {
+                    for (int i = 0; i < result.Count; i++)
+                    {
+                        var origin = result[i];
+                        for (int dx = -3; dx <= 3; dx++)
+                        {
+                            for (int dy = -3; dy <= 3; dy++)
+                            {
+                                int d2 = dx * dx + dy * dy;
+                                if (d2 < 2 || d2 > 10) continue;
+                                var jump = new Vector3Int(origin.x + dx, origin.y + dy, origin.z);
+                                if (visited.Contains(jump) || !allowedSet.Contains(jump)) continue;
+                                if (!tm.tileDataDict.TryGetValue(jump, out var jTd) || jTd == null) continue;
+                                if (onlyFaithId > 0 && jTd.faithIndex != onlyFaithId) continue;
+                                if (HasRiverGapBetween(tm, origin, jump))
+                                {
+                                    visited.Add(jump);
+                                    frontier.Add(jump);
+                                }
+                            }
+                        }
+                    }
+                    if (frontier.Count == 0) break;
+                }
+
                 int pickIdx = UnityEngine.Random.Range(0, frontier.Count);
                 Vector3Int cur = frontier[pickIdx];
                 frontier.RemoveAt(pickIdx);
@@ -543,13 +618,17 @@ namespace DynamicReligions
             {
                 if (!tm.tileDataDict.TryGetValue(pos, out var srcTd) || srcTd == null) continue;
                 bool srcInNation = srcTd.kingdomIndex == nationId;
+                bool nearWater = false;
 
                 for (int d = 0; d < Dirs.Length; d++)
                 {
                     Vector3Int nb = pos + Dirs[d];
-                    if (seen.Contains(nb)) continue;
-                    if (!tm.tileDataDict.TryGetValue(nb, out var nbTd) || nbTd == null) continue;
-                    if (nbTd.faithIndex == faith.ID || nbTd.kingdomIndex <= 0) continue;
+                    if (!tm.tileDataDict.TryGetValue(nb, out var nbTd) || nbTd == null || nbTd.kingdomIndex <= 0)
+                    {
+                        nearWater = true;
+                        continue;
+                    }
+                    if (seen.Contains(nb) || nbTd.faithIndex == faith.ID) continue;
 
                     bool nbInNation = nbTd.kingdomIndex == nationId;
                     if (!srcInNation && !nbInNation) continue;
@@ -558,6 +637,33 @@ namespace DynamicReligions
                     float score = ComputeConversionScore(fMeta, nbTd, nbInNation);
                     if (score > 0.05f)
                         scoredCandidates.Add(new KeyValuePair<Vector3Int, float>(nb, score));
+                }
+
+                // Allow crossing narrow rivers/straits (1-3 tiles of water) from coastal/riverbank tiles
+                if (nearWater)
+                {
+                    for (int dx = -3; dx <= 3; dx++)
+                    {
+                        for (int dy = -3; dy <= 3; dy++)
+                        {
+                            int d2 = dx * dx + dy * dy;
+                            if (d2 < 2 || d2 > 10) continue;
+                            Vector3Int nb = new Vector3Int(pos.x + dx, pos.y + dy, pos.z);
+                            if (seen.Contains(nb)) continue;
+                            if (!tm.tileDataDict.TryGetValue(nb, out var nbTd) || nbTd == null) continue;
+                            if (nbTd.faithIndex == faith.ID || nbTd.kingdomIndex <= 0) continue;
+
+                            bool nbInNation = nbTd.kingdomIndex == nationId;
+                            if (!srcInNation && !nbInNation) continue;
+                            if (!HasRiverGapBetween(tm, pos, nb)) continue;
+
+                            seen.Add(nb);
+                            float riverFactor = fMeta.LeaderTrait == ReligiousTraits.MissionaryZeal ? 0.90f : 0.55f;
+                            float score = ComputeConversionScore(fMeta, nbTd, nbInNation) * riverFactor;
+                            if (score > 0.05f)
+                                scoredCandidates.Add(new KeyValuePair<Vector3Int, float>(nb, score));
+                        }
+                    }
                 }
             }
 

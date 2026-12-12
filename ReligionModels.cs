@@ -91,19 +91,19 @@ namespace DynamicReligions
     [Serializable]
     public class ReligionDeckWeights
     {
-        public float FoundReligion = 12f;
-        public float ExpandReligion = 28f;
-        public float ReligiousSplit = 10f;
-        public float SmallReligiousSplit = 14f;
-        public float NewReligiousLeader = 12f;
-        public float ReligiousCoup = 16f;
-        public float ReligiousUnification = 18f;
+        public float FoundReligion = 0.15f;
+        public float ExpandReligion = 0.25f;
+        public float ReligiousSplit = 0.08f;
+        public float SmallReligiousSplit = 0.12f;
+        public float NewReligiousLeader = 0.10f;
+        public float ReligiousCoup = 0.20f;
+        public float ReligiousUnification = 0.20f;
     }
 
     [Serializable]
     public class ModSavePayload
     {
-        public int Version = 1;
+        public int Version = 2;
         public List<FaithMeta> Faiths = new List<FaithMeta>();
         public List<NationMeta> Nations = new List<NationMeta>();
         public ReligionDeckWeights Weights = new ReligionDeckWeights();
@@ -137,6 +137,11 @@ namespace DynamicReligions
         public static bool PendingPolyOverrideForNextFound = false;
         public static bool NextFoundMonotheistic = true;
         public static bool StatsDirty = false;
+        public static bool StatsInitialized = false;
+        public static float CardToastUntil = 0f;
+        public static string CardToastTitle = "";
+        public static string CardToastDesc = "";
+        public static TilemapManager CachedTileMan = null;
 
         private static readonly string[] LeaderPrefixes = new[]
         {
@@ -176,6 +181,47 @@ namespace DynamicReligions
             LastCardTitle = "";
             LastCardSummary = "";
             PendingPolyOverrideForNextFound = false;
+            StatsDirty = false;
+            StatsInitialized = false;
+            CardToastUntil = 0f;
+            CardToastTitle = "";
+            CardToastDesc = "";
+        }
+
+        public static void ShowCardToast(string title, string desc, float seconds = 6f)
+        {
+            LastCardTitle = title ?? "";
+            LastCardSummary = desc ?? "";
+            CardToastTitle = LastCardTitle;
+            CardToastDesc = LastCardSummary;
+            CardToastUntil = Time.realtimeSinceStartup + seconds;
+        }
+
+        public static void AdjustTileFaithCount(int nationId, int faithId, int delta)
+        {
+            if (delta == 0) return;
+
+            if (faithId > 0)
+            {
+                GlobalFaithCounts.TryGetValue(faithId, out int g);
+                int ng = Math.Max(0, g + delta);
+                if (ng > 0) GlobalFaithCounts[faithId] = ng;
+                else GlobalFaithCounts.Remove(faithId);
+            }
+
+            if (nationId > 0 && faithId > 0)
+            {
+                if (!NationFaithCounts.TryGetValue(nationId, out var dict))
+                {
+                    if (delta < 0) return;
+                    dict = new Dictionary<int, int>();
+                    NationFaithCounts[nationId] = dict;
+                }
+                dict.TryGetValue(faithId, out int cur);
+                int nc = Math.Max(0, cur + delta);
+                if (nc > 0) dict[faithId] = nc;
+                else dict.Remove(faithId);
+            }
         }
 
         public static void LogEvent(string msg)
@@ -313,10 +359,24 @@ namespace DynamicReligions
                     }
                 }
                 if (payload.Weights != null)
+                {
                     Weights = payload.Weights;
+                    if (payload.Version < 2)
+                    {
+                        // Migrate legacy v1 weights (0..60 scale) down to vanilla 0..1 scale
+                        Weights.FoundReligion = Mathf.Clamp(Weights.FoundReligion / 100f, 0f, 2f);
+                        Weights.ExpandReligion = Mathf.Clamp(Weights.ExpandReligion / 100f, 0f, 2f);
+                        Weights.ReligiousSplit = Mathf.Clamp(Weights.ReligiousSplit / 100f, 0f, 2f);
+                        Weights.SmallReligiousSplit = Mathf.Clamp(Weights.SmallReligiousSplit / 100f, 0f, 2f);
+                        Weights.NewReligiousLeader = Mathf.Clamp(Weights.NewReligiousLeader / 100f, 0f, 2f);
+                        Weights.ReligiousCoup = Mathf.Clamp(Weights.ReligiousCoup / 100f, 0f, 2f);
+                        Weights.ReligiousUnification = Mathf.Clamp(Weights.ReligiousUnification / 100f, 0f, 2f);
+                    }
+                }
                 RecentEvents.Clear();
                 if (payload.RecentEvents != null)
                     RecentEvents.AddRange(payload.RecentEvents);
+                StatsInitialized = false;
                 return true;
             }
             catch (Exception ex)

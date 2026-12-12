@@ -49,33 +49,41 @@ namespace DynamicReligions
             int kingdomIndex,
             int originIndex,
             ref int faithIndex,
-            int groupIndex)
+            int groupIndex,
+            out (bool hadPrev, int oldK, int oldF) __state)
         {
-            if (ModState.AllowFaithOverwrite) return;
-            if (kingdomIndex <= 0)
-            {
-                faithIndex = 0;
-                return;
-            }
+            ModState.CachedTileMan = __instance;
+            __state = (false, 0, 0);
 
             if (__instance.tileDataDict != null &&
                 __instance.tileDataDict.TryGetValue(tilePosition, out var existing) &&
                 existing != null)
             {
-                // Preserve whatever faith (or unfaith'd 0) currently exists on the tile
-                faithIndex = existing.faithIndex;
+                __state = (true, existing.kingdomIndex, existing.faithIndex);
+                if (!ModState.AllowFaithOverwrite)
+                    faithIndex = kingdomIndex <= 0 ? 0 : existing.faithIndex;
             }
-            else
+            else if (!ModState.AllowFaithOverwrite)
             {
-                // Brand new tile outside previous territory starts unfaith'd unless faith tools paint it
                 faithIndex = 0;
             }
         }
 
         [HarmonyPatch(nameof(TilemapManager.SetTile))]
         [HarmonyPostfix]
-        public static void SetTilePostfix()
+        public static void SetTilePostfix(
+            int kingdomIndex,
+            int faithIndex,
+            (bool hadPrev, int oldK, int oldF) __state)
         {
+            if (ModState.StatsInitialized)
+            {
+                if (__state.hadPrev && __state.oldF > 0 && (__state.oldK != kingdomIndex || __state.oldF != faithIndex))
+                    ModState.AdjustTileFaithCount(__state.oldK, __state.oldF, -1);
+
+                if (faithIndex > 0 && (!__state.hadPrev || __state.oldK != kingdomIndex || __state.oldF != faithIndex))
+                    ModState.AdjustTileFaithCount(kingdomIndex, faithIndex, +1);
+            }
             ModState.StatsDirty = true;
         }
 
@@ -94,10 +102,20 @@ namespace DynamicReligions
             return false;
         }
 
+        [HarmonyPatch("Start")]
+        [HarmonyPostfix]
+        public static void StartPostfix(TilemapManager __instance)
+        {
+            ModState.CachedTileMan = __instance;
+            ModState.Reset();
+            ReligionEngine.RebuildFaithStatsFromMap(__instance);
+        }
+
         [HarmonyPatch("ApplyLoadedData")]
         [HarmonyPostfix]
         public static void ApplyLoadedDataPostfix(TilemapManager __instance)
         {
+            ModState.CachedTileMan = __instance;
             if (!string.IsNullOrEmpty(ModState.PendingLoadFilePath) && ModState.LoadSidecar(ModState.PendingLoadFilePath))
             {
                 ModState.LogEvent("Loaded religion layer sidecar data.");
@@ -106,7 +124,7 @@ namespace DynamicReligions
             {
                 ModState.Reset();
             }
-            ReligionEngine.RecalculateFaithStats(__instance);
+            ReligionEngine.RebuildFaithStatsFromMap(__instance);
         }
 
         [HarmonyPatch(nameof(TilemapManager.switchFaiths))]
@@ -127,11 +145,37 @@ namespace DynamicReligions
             ModState.NextAdoptIsFoundBlob = true;
         }
 
+        [HarmonyPatch(nameof(drawCard.NewFaith))]
+        [HarmonyPostfix]
+        public static void NewFaithPostfix(drawCard __instance)
+        {
+            ModState.NextAdoptIsFoundBlob = false;
+            if (__instance != null && __instance.tileMan != null && __instance.brush != null)
+            {
+                var n = ReligionEngine.FindNation(__instance.tileMan, __instance.brush.selectedNation);
+                if (n != null)
+                    n.cantFound = !ReligionEngine.CanFoundReligionInNation(__instance.tileMan, n.ID);
+            }
+        }
+
         [HarmonyPatch(nameof(drawCard.NewFaithMaker))]
         [HarmonyPrefix]
         public static void NewFaithMakerPrefix()
         {
             ModState.NextAdoptIsFoundBlob = true;
+        }
+
+        [HarmonyPatch(nameof(drawCard.NewFaithMaker))]
+        [HarmonyPostfix]
+        public static void NewFaithMakerPostfix(drawCard __instance)
+        {
+            ModState.NextAdoptIsFoundBlob = false;
+            if (__instance != null && __instance.tileMan != null && __instance.brush != null)
+            {
+                var n = ReligionEngine.FindNation(__instance.tileMan, __instance.brush.selectedNation);
+                if (n != null)
+                    n.cantFound = !ReligionEngine.CanFoundReligionInNation(__instance.tileMan, n.ID);
+            }
         }
 
         [HarmonyPatch(nameof(drawCard.pickCard))]
@@ -140,14 +184,20 @@ namespace DynamicReligions
         {
             if (__instance == null || __instance.tileMan == null || __instance.brush == null) return;
 
-            int nationId = __instance.brush.selectedNation;
             var tm = __instance.tileMan;
+            ModState.CachedTileMan = tm;
+            int nationId = __instance.brush.selectedNation;
 
-            if (ModState.StatsDirty)
+            if (ModState.StatsDirty || !ModState.StatsInitialized)
             {
                 ReligionEngine.RecalculateFaithStats(tm);
                 ModState.StatsDirty = false;
             }
+
+            // Ensure Found Religion is allowed on partially-covered nations
+            var activeNation = ReligionEngine.FindNation(tm, nationId);
+            if (activeNation != null)
+                activeNation.cantFound = !ReligionEngine.CanFoundReligionInNation(tm, nationId);
 
             // Never allow removed Adopt Religion card to resolve
             bool invalidVanilla = __result == null || __result.cardName == ReligionCardNames.AdoptReligion;
@@ -181,7 +231,12 @@ namespace DynamicReligions
                 }
             }
 
-            if (customTotal > 0f && (invalidVanilla || UnityEngine.Random.Range(0f, vanillaTotal + customTotal) < customTotal))
+            // Cap custom deck draw share vs vanilla deck so enabling specific vanilla cards (Split, Union, etc.) works reliably
+            float effectiveCustom = vanillaTotal > 0f ? Mathf.Min(customTotal, vanillaTotal * 0.50f) : customTotal;
+
+            if (customTotal > 0f && (invalidVanilla && validVanilla.Count == 0 ||
+                                     (invalidVanilla && UnityEngine.Random.Range(0f, vanillaTotal + effectiveCustom) < effectiveCustom) ||
+                                     (!invalidVanilla && UnityEngine.Random.Range(0f, vanillaTotal + effectiveCustom) < effectiveCustom)))
             {
                 float r = UnityEngine.Random.Range(0f, customTotal);
                 float acc = 0f;
@@ -269,12 +324,24 @@ namespace DynamicReligions
     {
         private static FieldInfo _stateField;
         private static FieldInfo _thisField;
+        private static FieldInfo _nationField;
+
+        private static bool IsCustomCardName(string name)
+        {
+            return name == ReligionCardNames.ExpandReligion ||
+                   name == ReligionCardNames.ReligiousSplit ||
+                   name == ReligionCardNames.SmallReligiousSplit ||
+                   name == ReligionCardNames.NewReligiousLeader ||
+                   name == ReligionCardNames.ReligiousCoup ||
+                   name == ReligionCardNames.ReligiousUnification;
+        }
 
         public static void Postfix(object __instance)
         {
             if (__instance == null) return;
             if (_stateField == null) _stateField = AccessTools.Field(__instance.GetType(), "<>1__state");
             if (_thisField == null) _thisField = AccessTools.Field(__instance.GetType(), "<>4__this");
+            if (_nationField == null) _nationField = AccessTools.Field(__instance.GetType(), "<nation>5__2");
 
             if (_stateField == null || _thisField == null) return;
 
@@ -284,21 +351,24 @@ namespace DynamicReligions
             var dc = _thisField.GetValue(__instance) as drawCard;
             if (dc == null || dc.tileMan == null) return;
 
-            int nationId = ModState.PendingDrawNationId > 0
-                ? ModState.PendingDrawNationId
-                : (dc.brush != null ? dc.brush.selectedNation : -1);
+            ModState.CachedTileMan = dc.tileMan;
 
-            if (ModState.PendingCustomCardExecution && !string.IsNullOrEmpty(ModState.PendingCustomCardName))
+            var drawnNation = _nationField?.GetValue(__instance) as Nations;
+            if (drawnNation == null)
+                return; // Draw() exited early without drawing a card
+
+            int nationId = drawnNation.ID;
+            if (nationId <= 0 || string.IsNullOrEmpty(dc.cardName))
+                return;
+
+            if (IsCustomCardName(dc.cardName))
             {
-                string card = ModState.PendingCustomCardName;
                 ModState.PendingCustomCardExecution = false;
                 ModState.PendingCustomCardName = null;
-
-                ExecuteCustomCardOnDraw(dc, nationId, card);
+                ExecuteCustomCardOnDraw(dc, nationId, dc.cardName);
             }
-            else if (dc.cardName == ReligionCardNames.NewLeader && nationId > 0 && ReligionEngine.IsPrl(nationId))
+            else if (dc.cardName == ReligionCardNames.NewLeader && ReligionEngine.IsPrl(nationId))
             {
-                // Secular Restoration trigger when New Leader hits a PRL nation
                 var nation = ReligionEngine.FindNation(dc.tileMan, nationId);
                 ReligionEngine.DeposePrl(dc.tileMan, nation, "New Leader card triggered Secular Restoration", rollSecularLeader: false);
             }
@@ -338,8 +408,7 @@ namespace DynamicReligions
                     return;
             }
 
-            ModState.LastCardTitle = title;
-            ModState.LastCardSummary = desc;
+            ModState.ShowCardToast(title, desc, 6f);
 
             if (dc.cardText != null)
             {

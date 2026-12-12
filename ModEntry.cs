@@ -15,19 +15,28 @@ namespace DynamicReligions
             MelonLogger.Msg("DynamicReligions initialized (Territorial Blobs, Splits, Leaders, Monotheism/Polytheism, PRLs).");
         }
 
+        private float _nextLookupTime = 0f;
+
         public override void OnSceneWasLoaded(int buildIndex, string sceneName)
         {
+            ModState.CachedTileMan = Object.FindObjectOfType<TilemapManager>();
             ModState.StatsDirty = true;
-            var tm = Object.FindObjectOfType<TilemapManager>();
-            if (tm == null)
+            if (ModState.CachedTileMan == null)
             {
                 // Returned to menu / cleared world
                 ModState.PendingLoadFilePath = null;
+                ModState.StatsInitialized = false;
             }
         }
 
         public override void OnUpdate()
         {
+            if (ModState.CachedTileMan == null && Time.realtimeSinceStartup >= _nextLookupTime)
+            {
+                _nextLookupTime = Time.realtimeSinceStartup + 1.0f;
+                ModState.CachedTileMan = Object.FindObjectOfType<TilemapManager>();
+            }
+
             if (Input.GetKeyDown(KeyCode.F8))
                 ModUI.ShowWindow = !ModUI.ShowWindow;
         }

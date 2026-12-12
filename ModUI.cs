@@ -15,8 +15,16 @@ namespace DynamicReligions
 
         public static void OnGUI()
         {
-            var tm = UnityEngine.Object.FindObjectOfType<TilemapManager>();
+            var tm = ModState.CachedTileMan;
             if (tm == null) return;
+
+            // Floating toast when a custom Religion Card executes
+            if (Time.realtimeSinceStartup < ModState.CardToastUntil && !string.IsNullOrEmpty(ModState.CardToastDesc))
+            {
+                float w = Mathf.Min(540f, Screen.width - 40f);
+                Rect toastRect = new Rect((Screen.width - w) * 0.5f, 12f, w, 54f);
+                GUI.Box(toastRect, $"<b>{ModState.CardToastTitle}</b>\n{ModState.CardToastDesc}");
+            }
 
             // Compact always-visible toggle pill
             if (GUI.Button(new Rect(Screen.width - 150f, 10f, 138f, 26f), ShowWindow ? "Close Faiths [F8]" : "Religions [F8]"))
@@ -237,13 +245,18 @@ namespace DynamicReligions
 
         private static void DrawDeckAndLogTab()
         {
-            GUILayout.Label("<b>Religion Card Deck Weights</b> (Adopt Religion is disabled):");
-            DrawWeightSlider("Expand Religion", ref ModState.Weights.ExpandReligion, 60f);
-            DrawWeightSlider("Religious Split", ref ModState.Weights.ReligiousSplit, 40f);
-            DrawWeightSlider("Small Religious Split", ref ModState.Weights.SmallReligiousSplit, 40f);
-            DrawWeightSlider("New Religious Leader", ref ModState.Weights.NewReligiousLeader, 40f);
-            DrawWeightSlider("Religious Coup", ref ModState.Weights.ReligiousCoup, 40f);
-            DrawWeightSlider("Religious Unification", ref ModState.Weights.ReligiousUnification, 40f);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("<b>Religion Card Weights</b> (0.00 - 1.50 vanilla scale):");
+            if (GUILayout.Button("Reset Defaults", GUILayout.Width(105)))
+                ModState.Weights = new ReligionDeckWeights();
+            GUILayout.EndHorizontal();
+
+            DrawWeightSlider("Expand Religion", ref ModState.Weights.ExpandReligion, 1.5f);
+            DrawWeightSlider("Religious Split", ref ModState.Weights.ReligiousSplit, 1.5f);
+            DrawWeightSlider("Small Religious Split", ref ModState.Weights.SmallReligiousSplit, 1.5f);
+            DrawWeightSlider("New Religious Leader", ref ModState.Weights.NewReligiousLeader, 1.5f);
+            DrawWeightSlider("Religious Coup", ref ModState.Weights.ReligiousCoup, 1.5f);
+            DrawWeightSlider("Religious Unification", ref ModState.Weights.ReligiousUnification, 1.5f);
 
             GUILayout.Space(8);
             GUILayout.Label("<b>Recent Religious History:</b>");
@@ -264,8 +277,8 @@ namespace DynamicReligions
         {
             GUILayout.BeginHorizontal();
             GUILayout.Label(label, GUILayout.Width(160));
-            value = GUILayout.HorizontalSlider(value, 0f, max, GUILayout.Width(190));
-            GUILayout.Label(value.ToString("F0"), GUILayout.Width(35));
+            value = GUILayout.HorizontalSlider(value, 0f, max, GUILayout.Width(185));
+            GUILayout.Label(value.ToString("F2"), GUILayout.Width(40));
             GUILayout.EndHorizontal();
         }
     }

@@ -131,6 +131,8 @@ namespace DynamicReligions
         public static bool PendingCustomCardExecution = false;
         public static string PendingCustomCardName = null;
         public static int PendingDrawNationId = -1;
+        public static bool AwaitingDrawFinish = false;
+        public static int DrawStartFrame = 0;
         public static string PendingLoadFilePath = null;
         public static string LastCardTitle = "";
         public static string LastCardSummary = "";
@@ -178,6 +180,8 @@ namespace DynamicReligions
             PendingCustomCardExecution = false;
             PendingCustomCardName = null;
             PendingDrawNationId = -1;
+            AwaitingDrawFinish = false;
+            DrawStartFrame = 0;
             LastCardTitle = "";
             LastCardSummary = "";
             PendingPolyOverrideForNextFound = false;

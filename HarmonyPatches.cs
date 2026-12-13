@@ -15,25 +15,6 @@ namespace DynamicReligions
             harmony.PatchAll(typeof(DrawCardPatches));
             harmony.PatchAll(typeof(MouseBrushPatches));
             harmony.PatchAll(typeof(SaveLoadPatches));
-
-            // Patch async state machine drawCard.<Draw>d__153.MoveNext dynamically
-            var drawSm = AccessTools.Inner(typeof(drawCard), "<Draw>d__153");
-            if (drawSm != null)
-            {
-                var moveNext = AccessTools.Method(drawSm, "MoveNext");
-                if (moveNext != null)
-                {
-                    harmony.Patch(
-                        moveNext,
-                        postfix: new HarmonyMethod(typeof(DrawStateMachinePatch), nameof(DrawStateMachinePatch.Postfix))
-                    );
-                    MelonLoader.MelonLogger.Msg("Patched drawCard.<Draw>d__153.MoveNext.");
-                }
-            }
-            else
-            {
-                MelonLoader.MelonLogger.Warning("Could not locate drawCard.<Draw>d__153 state machine.");
-            }
         }
     }
 
@@ -255,6 +236,8 @@ namespace DynamicReligions
                 ModState.PendingCustomCardExecution = true;
                 ModState.PendingCustomCardName = pickedCustom;
                 ModState.PendingDrawNationId = nationId;
+                ModState.AwaitingDrawFinish = true;
+                ModState.DrawStartFrame = Time.frameCount;
                 return;
             }
 
@@ -278,8 +261,48 @@ namespace DynamicReligions
             }
 
             ModState.PendingCustomCardExecution = false;
-            ModState.PendingCustomCardName = null;
+            ModState.PendingCustomCardName = __result != null ? __result.cardName : null;
             ModState.PendingDrawNationId = nationId;
+            ModState.AwaitingDrawFinish = true;
+            ModState.DrawStartFrame = Time.frameCount;
+        }
+
+        [HarmonyPatch(nameof(drawCard.Draw))]
+        [HarmonyPrefix]
+        public static void DrawPrefix()
+        {
+            ModState.AwaitingDrawFinish = false;
+            ModState.PendingCustomCardExecution = false;
+            ModState.PendingCustomCardName = null;
+        }
+
+        [HarmonyPatch(nameof(drawCard.Draw))]
+        [HarmonyPostfix]
+        public static void DrawPostfix(drawCard __instance)
+        {
+            if (__instance == null || __instance.tileMan == null) return;
+            if (!ModState.AwaitingDrawFinish) return;
+
+            bool hasPendingAffected = __instance.tileMan.affectedNations != null && __instance.tileMan.affectedNations.Count > 0;
+            bool isDiverge = ModState.PendingCustomCardName == "Diverge Origin";
+            if (!hasPendingAffected && !isDiverge)
+            {
+                DrawCardTurnHelper.FinalizeDrawnTurn(__instance);
+            }
+        }
+
+        [HarmonyPatch("Update")]
+        [HarmonyPostfix]
+        public static void UpdatePostfix(drawCard __instance)
+        {
+            if (__instance == null || __instance.tileMan == null) return;
+            if (!ModState.AwaitingDrawFinish) return;
+
+            bool hasPendingAffected = __instance.tileMan.affectedNations != null && __instance.tileMan.affectedNations.Count > 0;
+            if (!hasPendingAffected && Time.frameCount > ModState.DrawStartFrame)
+            {
+                DrawCardTurnHelper.FinalizeDrawnTurn(__instance);
+            }
         }
 
         private static List<KeyValuePair<string, float>> BuildEligibleCustomCards(TilemapManager tm, int nationId)
@@ -320,12 +343,8 @@ namespace DynamicReligions
         }
     }
 
-    internal static class DrawStateMachinePatch
+    internal static class DrawCardTurnHelper
     {
-        private static FieldInfo _stateField;
-        private static FieldInfo _thisField;
-        private static FieldInfo _nationField;
-
         private static bool IsCustomCardName(string name)
         {
             return name == ReligionCardNames.ExpandReligion ||
@@ -336,38 +355,29 @@ namespace DynamicReligions
                    name == ReligionCardNames.ReligiousUnification;
         }
 
-        public static void Postfix(object __instance)
+        public static void FinalizeDrawnTurn(drawCard dc)
         {
-            if (__instance == null) return;
-            if (_stateField == null) _stateField = AccessTools.Field(__instance.GetType(), "<>1__state");
-            if (_thisField == null) _thisField = AccessTools.Field(__instance.GetType(), "<>4__this");
-            if (_nationField == null) _nationField = AccessTools.Field(__instance.GetType(), "<nation>5__2");
+            if (!ModState.AwaitingDrawFinish || dc == null || dc.tileMan == null) return;
 
-            if (_stateField == null || _thisField == null) return;
-
-            int state = (int)_stateField.GetValue(__instance);
-            if (state != -2) return; // Only run once the async Draw() method finishes
-
-            var dc = _thisField.GetValue(__instance) as drawCard;
-            if (dc == null || dc.tileMan == null) return;
-
+            ModState.AwaitingDrawFinish = false;
             ModState.CachedTileMan = dc.tileMan;
 
-            var drawnNation = _nationField?.GetValue(__instance) as Nations;
-            if (drawnNation == null)
-                return; // Draw() exited early without drawing a card
+            int nationId = ModState.PendingDrawNationId;
+            string card = ModState.PendingCustomCardName ?? dc.cardName;
+            bool wasCustom = ModState.PendingCustomCardExecution || IsCustomCardName(card);
 
-            int nationId = drawnNation.ID;
-            if (nationId <= 0 || string.IsNullOrEmpty(dc.cardName))
+            ModState.PendingCustomCardExecution = false;
+            ModState.PendingCustomCardName = null;
+            ModState.PendingDrawNationId = -1;
+
+            if (nationId <= 0 || string.IsNullOrEmpty(card))
                 return;
 
-            if (IsCustomCardName(dc.cardName))
+            if (wasCustom)
             {
-                ModState.PendingCustomCardExecution = false;
-                ModState.PendingCustomCardName = null;
-                ExecuteCustomCardOnDraw(dc, nationId, dc.cardName);
+                ExecuteCustomCardOnDraw(dc, nationId, card);
             }
-            else if (dc.cardName == ReligionCardNames.NewLeader && ReligionEngine.IsPrl(nationId))
+            else if (card == ReligionCardNames.NewLeader && ReligionEngine.IsPrl(nationId))
             {
                 var nation = ReligionEngine.FindNation(dc.tileMan, nationId);
                 ReligionEngine.DeposePrl(dc.tileMan, nation, "New Leader card triggered Secular Restoration", rollSecularLeader: false);
